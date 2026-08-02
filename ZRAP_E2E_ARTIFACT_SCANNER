@@ -1,0 +1,134 @@
+*&---------------------------------------------------------------------*
+*& Report ZRAP_E2E_ARTIFACT_SCANNER
+*& Description: Consolidates CDS, BDEF, BP Class, SRVD, and SRVB into a single layout
+*&---------------------------------------------------------------------*
+REPORT zrap_e2e_artifact_scanner.
+
+TABLES: tadir.
+
+*--- Selection Screen ---
+SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE TEXT-001.
+  PARAMETERS: p_pkg TYPE tadir-devclass OBLIGATORY DEFAULT '$TMP'.
+SELECTION-SCREEN END OF BLOCK b1.
+
+*--- Types Definition ---
+TYPES: BEGIN OF ty_output,
+         package    TYPE tadir-devclass,
+         cds_view   TYPE string,
+         bdef       TYPE string,
+         bp_class   TYPE string,
+         srv_def    TYPE string,
+         srv_bind   TYPE string,
+       END OF ty_output.
+
+DATA: lt_output TYPE STANDARD TABLE OF ty_output,
+      ls_output TYPE ty_output,
+      lo_alv    TYPE REF TO cl_salv_table,
+      lo_cols   TYPE REF TO cl_salv_columns_table,
+      lo_col    TYPE REF TO cl_salv_column_list.
+
+START-OF-SELECTION.
+
+  " 1. Gather all development objects inside the requested package
+  SELECT object, obj_name
+    FROM tadir
+    INTO TABLE @DATA(lt_tadir)
+    WHERE devclass = @p_pkg
+      AND object IN ('DDLS', 'BDEF', 'CLAS', 'SRVD', 'SRVB').
+
+  IF lt_tadir IS INITIAL.
+    MESSAGE 'No RAP artifacts found in the selected package.' TYPE 'I'.
+    RETURN.
+  ENDIF.
+
+  " 2. Segregate objects by type for efficient mapping cross-reference
+  DATA(lt_cds)  = VALUE tadir_t( FOR s IN lt_tadir WHERE ( object = 'DDLS' ) ( s ) ).
+  DATA(lt_bdef) = VALUE tadir_t( FOR s IN lt_tadir WHERE ( object = 'BDEF' ) ( s ) ).
+  DATA(lt_clas) = VALUE tadir_t( FOR s IN lt_tadir WHERE ( object = 'CLAS' ) ( s ) ).
+  DATA(lt_srvd) = VALUE tadir_t( FOR s IN lt_tadir WHERE ( object = 'SRVD' ) ( s ) ).
+  DATA(lt_srvb) = VALUE tadir_t( FOR s IN lt_tadir WHERE ( object = 'SRVB' ) ( s ) ).
+
+  " 3. Map RAP relationships iteratively using common naming patterns/cross-references
+  LOOP AT lt_cds ASSIGNING FIELD-SYMBOL(<fs_cds>).
+    CLEAR ls_output.
+    ls_output-package  = p_pkg.
+    ls_output-cds_view = <fs_cds>-obj_name.
+
+    " Find corresponding BDEF (Usually shares name with the root CDS View)
+    READ TABLE lt_bdef ASSIGNING FIELD-SYMBOL(<fs_bdef>) WITH KEY obj_name = <fs_cds>-obj_name.
+    IF sy-subrc = 0.
+      ls_output-bdef = <fs_bdef>-obj_name.
+      
+      " Find corresponding Behavior Implementation Pool Class (BP Class)
+      " Checks for standard RAP behavioral naming syntax matching the pattern
+      LOOP AT lt_clas ASSIGNING FIELD-SYMBOL(<fs_clas>) WHERE obj_name CP 'ZBP_*' OR obj_name CP 'ZCL_*'.
+        " Optional: Can read cross-reference tables like RECO_OBJ_CONN or query class definitions if stricter binding is needed
+        DATA(lv_bdef_sub) = substring_to( val = <fs_bdef>-obj_name len = 20 ).
+        IF <fs_clas>-obj_name CS lv_bdef_sub.
+          ls_output-bp_class = <fs_clas>-obj_name.
+          EXIT.
+        ENDIF.
+      ENDLOOP.
+    ENDIF.
+
+    " Find corresponding Service Definition exposing this entity context
+    LOOP AT lt_srvd ASSIGNING FIELD-SYMBOL(<fs_srvd>).
+      " Checks via cross-reference table checks or standard core string alignment matches
+      DATA(lv_cds_sub) = substring_to( val = <fs_cds>-obj_name len = 15 ).
+      IF <fs_srvd>-obj_name CS lv_cds_sub.
+        ls_output-srv_def = <fs_srvd>-obj_name.
+        
+        " Map Service Binding connected to the current Service Definition 
+        READ TABLE lt_srvb ASSIGNING FIELD-SYMBOL(<fs_srvb>) WITH KEY obj_name = <fs_srvd>-obj_name.
+        IF sy-subrc <> 0.
+          " Fallback to partial text binding logic search
+          LOOP AT lt_srvb ASSIGNING FIELD-SYMBOL(<fs_srvb_sub>).
+             IF <fs_srvb_sub>-obj_name CS substring_to( val = <fs_srvd>-obj_name len = 15 ).
+                ls_output-srv_bind = <fs_srvb_sub>-obj_name.
+                EXIT.
+             ENDIF.
+          ENDLOOP.
+        ELSE.
+          ls_output-srv_bind = <fs_srvb>-obj_name.
+        ENDIF.
+        EXIT.
+      ENDIF.
+    ENDLOOP.
+
+    APPEND ls_output TO lt_output.
+  ENDLOOP.
+
+  " 4. Generate the interactive ALV Display via SALV framework
+  TRY.
+      cl_salv_table=>factory(
+        IMPORTING
+          r_salv_table = lo_alv
+        CHANGING
+          t_table      = lt_output ).
+
+      " Set optimized column width adjustments
+      lo_cols = lo_alv->get_columns( ).
+      lo_cols->set_optimize( abap_true ).
+
+      " Customize Column Labels for Clarity
+      lo_col ?= lo_cols->get_column( 'CDS_VIEW' ).
+      lo_col->set_long_text( 'CDS View Entity' ).
+      
+      lo_col ?= lo_cols->get_column( 'BDEF' ).
+      lo_col->set_long_text( 'Behavior Def (BDEF)' ).
+
+      lo_col ?= lo_cols->get_column( 'BP_CLASS' ).
+      lo_col->set_long_text( 'Behavior Implementation (BP)' ).
+
+      lo_col ?= lo_cols->get_column( 'SRV_DEF' ).
+      lo_col->set_long_text( 'Service Definition' ).
+
+      lo_col ?= lo_cols->get_column( 'SRV_BIND' ).
+      lo_col->set_long_text( 'Service Binding' ).
+
+      " Display Grid Layout
+      lo_alv->display( ).
+
+    CATCH cx_salv_msg INTO DATA(lx_msg).
+      MESSAGE lx_msg->get_text( ) TYPE 'E'.
+  ENDTRY.
