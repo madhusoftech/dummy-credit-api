@@ -1,0 +1,147 @@
+*&---------------------------------------------------------------------*
+*& Report ZRAP_E2E_ARTIFACT_SCANNER_V2
+*& Description: Cross-references RAP chains directly using explicit Search Options
+*&---------------------------------------------------------------------*
+REPORT zrap_e2e_artifact_scanner_v2.
+
+TABLES: tadir.
+
+*--- Selection Screen ---
+SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE TEXT-001.
+  SELECT-OPTIONS: s_cds   FOR tadir-obj_name, " CDS View Entities (DDLS)
+                  s_bdef  FOR tadir-obj_name, " Behavior Definitions
+                  s_class FOR tadir-obj_name, " Behavior Implementation Pools (BP)
+                  s_srvd  FOR tadir-obj_name, " Service Definitions
+                  s_srvb  FOR tadir-obj_name. " Service Bindings
+SELECTION-SCREEN END OF BLOCK b1.
+
+*--- Output Structure ---
+TYPES: BEGIN OF ty_output,
+         cds_view TYPE tadir-obj_name,
+         bdef     TYPE tadir-obj_name,
+         bp_class TYPE tadir-obj_name,
+         srv_def  TYPE tadir-obj_name,
+         srv_bind TYPE tadir-obj_name,
+         package  TYPE tadir-devclass,
+       END OF ty_output.
+
+DATA: lt_output TYPE STANDARD TABLE OF ty_output,
+      ls_output TYPE ty_output,
+      lo_alv    TYPE REF TO cl_salv_table,
+      lo_cols   TYPE REF TO cl_salv_columns_table,
+      lo_col    TYPE REF TO cl_salv_column_list.
+
+START-OF-SELECTION.
+
+  " 1. Select directly from TADIR based on individual Selection Screen parameters
+  SELECT object, obj_name, devclass
+    FROM tadir
+    INTO TABLE @DATA(lt_tadir)
+    WHERE ( object = 'DDLS' AND obj_name IN @s_cds )
+       OR ( object = 'BDEF' AND obj_name IN @s_bdef )
+       OR ( object = 'CLAS' AND obj_name IN @s_class )
+       OR ( object = 'SRVD' AND obj_name IN @s_srvd )
+       OR ( object = 'SRVB' AND obj_name IN @s_srvb ).
+
+  IF lt_tadir IS INITIAL.
+    MESSAGE 'No RAP artifacts matched your criteria.' TYPE 'I'.
+    RETURN.
+  ENDIF.
+
+  " 2. Isolate internal sub-tables to handle baseline relational lookups
+  DATA(lt_cds)  = VALUE tadir_t( FOR s IN lt_tadir WHERE ( object = 'DDLS' ) ( s ) ).
+  DATA(lt_bdef) = VALUE tadir_t( FOR s IN lt_tadir WHERE ( object = 'BDEF' ) ( s ) ).
+  DATA(lt_clas) = VALUE tadir_t( FOR s IN lt_tadir WHERE ( object = 'CLAS' ) ( s ) ).
+  DATA(lt_srvd) = VALUE tadir_t( FOR s IN lt_tadir WHERE ( object = 'SRVD' ) ( s ) ).
+  DATA(lt_srvb) = VALUE tadir_t( FOR s IN lt_tadir WHERE ( object = 'SRVB' ) ( s ) ).
+
+  " 3. Build baseline map driven by found Core Data Services (CDS Views)
+  LOOP AT lt_cds ASSIGNING FIELD-SYMBOL(<fs_cds>).
+    CLEAR ls_output.
+    ls_output-cds_view = <fs_cds>-obj_name.
+    ls_output-package  = <fs_cds>-devclass.
+
+    " Map BDEF matching exact technical identifier naming convention
+    READ TABLE lt_bdef ASSIGNING FIELD-SYMBOL(<fs_bdef>) 
+      WITH KEY obj_name = <fs_cds>-obj_name.
+    IF sy-subrc = 0.
+      ls_output-bdef = <fs_bdef>-obj_name.
+    ENDIF.
+
+    " Map Behavior Implementation Class using a safe prefix substring length boundary
+    DATA(lv_cds_len) = nmin( val1 = 15 val2 = strlen( <fs_cds>-obj_name ) ).
+    DATA(lv_cds_sub) = substring( val = <fs_cds>-obj_name off = 0 len = lv_cds_len ).
+
+    LOOP AT lt_clas ASSIGNING FIELD-SYMBOL(<fs_clas>) WHERE obj_name CS lv_cds_sub.
+      ls_output-bp_class = <fs_clas>-obj_name.
+      EXIT.
+    ENDLOOP.
+
+    " Map Service Definition exposing this entity matrix 
+    LOOP AT lt_srvd ASSIGNING FIELD-SYMBOL(<fs_srvd>) WHERE obj_name CS lv_cds_sub.
+      ls_output-srv_def = <fs_srvd>-obj_name.
+      EXIT.
+    ENDLOOP.
+
+    " Map Service Binding connected to either the found Service Definition or core naming structure
+    IF ls_output-srv_def IS NOT INITIAL.
+      DATA(lv_srvd_len) = nmin( val1 = 15 val2 = strlen( ls_output-srv_def ) ).
+      DATA(lv_srvd_sub) = substring( val = ls_output-srv_def off = 0 len = lv_srvd_len ).
+      
+      LOOP AT lt_srvb ASSIGNING FIELD-SYMBOL(<fs_srvb>) WHERE obj_name CS lv_srvd_sub.
+        ls_output-srv_bind = <fs_srvb>-obj_name.
+        EXIT.
+      ENDLOOP.
+    ENDIF.
+
+    APPEND ls_output TO lt_output.
+  ENDLOOP.
+
+  " 4. Add orphaned parameters entered directly via the user interface screen 
+  " (Handles cases where a user searches for an SRVB or SRVD alone without its CDS baseline populated)
+  LOOP AT lt_tadir ASSIGNING FIELD-SYMBOL(<fs_orphan>) WHERE object <> 'DDLS'.
+    READ TABLE lt_output TRANSPORTING NO FIELDS WITH KEY bdef     = <fs_orphan>-obj_name.
+    CHECK sy-subrc <> 0.
+    READ TABLE lt_output TRANSPORTING NO FIELDS WITH KEY bp_class = <fs_orphan>-obj_name.
+    CHECK sy-subrc <> 0.
+    READ TABLE lt_output TRANSPORTING NO FIELDS WITH KEY srv_def  = <fs_orphan>-obj_name.
+    CHECK sy-subrc <> 0.
+    READ TABLE lt_output TRANSPORTING NO FIELDS WITH KEY srv_bind = <fs_orphan>-obj_name.
+    CHECK sy-subrc <> 0.
+
+    " Create an independent tracking entry for unlinked entities
+    CLEAR ls_output.
+    ls_output-package = <fs_orphan>-devclass.
+    CASE <fs_orphan>-object.
+      WHEN 'BDEF'. ls_output-bdef     = <fs_orphan>-obj_name.
+      WHEN 'CLAS'. ls_output-bp_class = <fs_orphan>-obj_name.
+      WHEN 'SRVD'. ls_output-srv_def  = <fs_orphan>-obj_name.
+      WHEN 'SRVB'. ls_output-srv_bind = <fs_orphan>-obj_name.
+    ENDCASE.
+    APPEND ls_output TO lt_output.
+  ENDLOOP.
+
+  " 5. Display the interactive layout safely in SALV
+  TRY.
+      cl_salv_table=>factory(
+        IMPORTING
+          r_salv_table = lo_alv
+        CHANGING
+          t_table      = lt_output ).
+
+      lo_cols = lo_alv->get_columns( ).
+      lo_cols->set_optimize( abap_true ).
+
+      " Labels
+      lo_col ?= lo_cols->get_column( 'CDS_VIEW' ). lo_col->set_long_text( 'CDS View Entity' ).
+      lo_col ?= lo_cols->get_column( 'BDEF' ).     lo_col->set_long_text( 'Behavior Def (BDEF)' ).
+      lo_col ?= lo_cols->get_column( 'BP_CLASS' ). lo_col->set_long_text( 'Behavior Implementation Pool' ).
+      lo_col ?= lo_cols->get_column( 'SRV_DEF' ).  lo_col->set_long_text( 'Service Definition' ).
+      lo_col ?= lo_cols->get_column( 'SRV_BIND' ). lo_col->set_long_text( 'Service Binding' ).
+      lo_col ?= lo_cols->get_column( 'PACKAGE' ).  lo_col->set_long_text( 'Dev Package' ).
+
+      lo_alv->display( ).
+
+    CATCH cx_salv_msg INTO DATA(lx_msg).
+      MESSAGE lx_msg->get_text( ) TYPE 'E'.
+  ENDTRY.
